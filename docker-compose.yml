@@ -1,0 +1,102 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    environment:
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - ELASTIC_APM_SERVER_URL=http://apm-server:8200
+      - ELASTIC_APM_SERVICE_NAME=fastapi-service
+      - ELASTIC_APM_ENVIRONMENT=dev
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      apm-server:
+        condition: service_started
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  # One-shot: install the apm-* index template (keyword/histogram/aggregate
+  # mappings the APM UI needs) before any APM data is written. Runs to completion
+  # and exits; downstream services wait on it via service_completed_successfully.
+  apm-template-init:
+    image: curlimages/curl:8.6.0
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    volumes:
+      - ./vector/apm-index-template.json:/tmp/apm-template.json:ro
+    command: >
+      curl -fsS -X PUT
+        "http://elasticsearch:9200/_index_template/apm-legacy"
+        -H "Content-Type: application/json"
+        --data-binary @/tmp/apm-template.json
+    restart: "no"
+
+  apm-server:
+    image: docker.elastic.co/apm/apm-server:8.12.0
+    container_name: apm-server
+    depends_on:
+      vector:
+        condition: service_started
+    ports:
+      - "8200:8200"
+    # Output APM events to Vector via the Logstash (lumberjack) protocol instead
+    # of writing to Elasticsearch directly. The Logstash output carries
+    # processor.event, which the Kibana APM UI needs. We mount a minimal config
+    # (single output namespace) since the image default ships an ES output.
+    volumes:
+      - ./apm-server.yml:/usr/share/apm-server/apm-server.yml:ro
+    command: ["apm-server", "-e", "--strict.perms=false"]
+    healthcheck:
+      interval: 10s
+      retries: 12
+      test: curl --write-out 'HTTP %{http_code}' --silent --output /dev/null http://localhost:8200/
+
+  vector:
+    image: timberio/vector:latest-debian
+    container_name: vector
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      apm-template-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
+    # Receives apm-server's lumberjack stream on 5044 (internal only).
+    expose:
+      - "5044"
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.12.0
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - XPACK_SECURITY_ENABLED=false
+    ports:
+      - "5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+volumes:
+  esdata:
+    driver: local

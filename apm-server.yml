@@ -1,0 +1,14 @@
+apm-server:
+  host: "0.0.0.0:8200"
+  # We send to Vector, not ES/Kibana, so apm-server can't (and shouldn't) wait
+  # for the Fleet APM integration to be installed.
+  data_streams:
+    wait_for_integration: false
+
+# Single output namespace only — send events to Vector over the Logstash
+# (lumberjack) protocol. apm-server does not allow more than one output.
+output.logstash:
+  hosts: ["vector:5044"]
+
+logging:
+  to_stderr: true

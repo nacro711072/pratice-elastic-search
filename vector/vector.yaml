@@ -1,0 +1,54 @@
+# Vector pipeline: receives Elastic APM events from apm-server (Logstash/lumberjack
+# output) and writes them into legacy apm-* indices that the Kibana APM UI reads.
+# This avoids Fleet + stack security entirely.
+
+sources:
+  apm:
+    type: logstash
+    address: 0.0.0.0:5044
+
+transforms:
+  # apm-server 8.x does NOT emit processor.event (it's normally added by the
+  # Fleet APM ingest pipeline). The event type is implied by which sub-object is
+  # present, so we reconstruct processor.{event,name} — the Kibana APM UI keys on
+  # processor.event — and route each type to its own apm-* index.
+  route:
+    type: remap
+    inputs: [apm]
+    source: |
+      # Drop fields the Vector logstash source / Beats framework inject that
+      # collide with APM's own mappings (host is an object in APM, but Vector
+      # sets it to the scalar peer IP).
+      del(.host)
+      del(.source_type)
+      del(."@metadata")
+
+      # NOTE on ordering: a raw transaction event carries BOTH a full
+      # `transaction` object AND a `span` object that only holds an id
+      # (span.id == transaction.id). A real span has `span.name`. So we must key
+      # on transaction.name / span.name, not just the presence of the objects.
+      if exists(.error) {
+        .processor = {"event": "error", "name": "error"}
+      } else if exists(.transaction.name) {
+        .processor = {"event": "transaction", "name": "transaction"}
+      } else if exists(.span.name) {
+        .processor = {"event": "span", "name": "transaction"}
+      } else {
+        # metricsets and aggregated transaction/service metrics
+        .processor = {"event": "metric", "name": "metric"}
+      }
+      .idx_event = .processor.event
+
+sinks:
+  es:
+    type: elasticsearch
+    inputs: [route]
+    endpoints: ["http://elasticsearch:9200"]
+    api_version: v8
+    mode: bulk
+    bulk:
+      index: "apm-{{ idx_event }}-%Y.%m.%d"
+    # ES is brought up healthy before Vector via compose; skip the startup probe
+    # so Vector doesn't crash-loop if it briefly races ES.
+    healthcheck:
+      enabled: false
